@@ -1,0 +1,22 @@
+# Python dependencies & environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node dependencies & builds
+node_modules/
+dist/
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# ML Model Assets (downloaded dynamically)
+backend/face_landmarker.task
+backend/facial_expression_model_weights.h5
+
+# Local config/logs
+.system_generated/
+*.log
