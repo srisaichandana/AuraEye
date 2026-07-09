@@ -292,11 +292,11 @@ Click **Start Live Analytics** and allow webcam permissions.
 ## Author
 
 **P. S. S. Chandana**  
-B.Tech in Computer Science and Business  
+B.Tech in Computer Science
 Indian Institute of Information Technology, Lucknow
 
 GitHub: https://github.com/srisaichandana  
-LinkedIn: https://www.linkedin.com/in/<your-linkedin-username>
+LinkedIn: https://www.linkedin.com/in/saisrichandana-pappala/
 
 ---
 
