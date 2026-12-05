@@ -1,5 +1,7 @@
 import os
+import tempfile
 import urllib.request
+import cv2
 import numpy as np
 import joblib
 
@@ -27,7 +29,11 @@ class EmotionClassifierManager:
     def init_cnn_model(self):
         """Build and load pre-trained CNN model for emotion recognition."""
         model_dir = os.path.dirname(os.path.abspath(__file__))
-        weights_path = os.path.join(model_dir, "facial_expression_model_weights.h5")
+        local_weights_path = os.path.join(model_dir, "facial_expression_model_weights.h5")
+        tmp_weights_path = os.path.join(tempfile.gettempdir(), "facial_expression_model_weights.h5")
+        weights_path = local_weights_path if os.path.exists(local_weights_path) else (
+            local_weights_path if os.access(model_dir, os.W_OK) else tmp_weights_path
+        )
         weights_url = "https://github.com/serengil/deepface_models/releases/download/v1.0/facial_expression_model_weights.h5"
 
         try:
@@ -80,8 +86,10 @@ class EmotionClassifierManager:
     def init_landmark_model(self):
         """Load the pre-trained landmark MLP classifier."""
         model_dir = os.path.dirname(os.path.abspath(__file__))
-        model_path = os.path.join(model_dir, "landmark_model.joblib")
-        
+        local_path = os.path.join(model_dir, "landmark_model.joblib")
+        tmp_path = os.path.join(tempfile.gettempdir(), "landmark_model.joblib")
+        model_path = local_path if os.path.exists(local_path) else tmp_path
+
         if os.path.exists(model_path):
             try:
                 self.landmark_model = joblib.load(model_path)
@@ -90,19 +98,23 @@ class EmotionClassifierManager:
                 print(f"[ERROR] Failed to load landmark model: {e}")
                 self.landmark_model = None
         else:
-            # If not trained yet, we will train it on the fly during runtime if needed,
-            # or from train_landmark_model.py
             print("[INFO] Landmark model weights not found. Running self-train on startup...")
             self.train_landmark_fallback()
 
     def train_landmark_fallback(self):
         """Train landmark classifier on synthetic data as a reliable fallback."""
         try:
-            from backend.train_landmark_model import train_and_save_landmark_model
-            train_and_save_landmark_model()
+            try:
+                from backend.train_landmark_model import train_and_save_landmark_model
+            except ImportError:
+                from train_landmark_model import train_and_save_landmark_model
             model_dir = os.path.dirname(os.path.abspath(__file__))
-            model_path = os.path.join(model_dir, "landmark_model.joblib")
-            self.landmark_model = joblib.load(model_path)
+            target_path = (
+                os.path.join(model_dir, "landmark_model.joblib")
+                if os.access(model_dir, os.W_OK)
+                else os.path.join(tempfile.gettempdir(), "landmark_model.joblib")
+            )
+            self.landmark_model = train_and_save_landmark_model(target_path)
             print("Fallback landmark training complete and loaded.")
         except Exception as e:
             print(f"[ERROR] Failed to run fallback landmark training: {e}")
@@ -199,6 +211,21 @@ class EmotionClassifierManager:
             else:
                 probs = {e: 0.14 for e in self.emotions}
                 probs["Neutral"] = 0.16
+
+            # Combine blendshape probabilities with MLP geometric probabilities when available
+            if self.landmark_model is not None and ratios is not None:
+                try:
+                    mlp_preds = self.landmark_model.predict_proba(np.expand_dims(ratios, axis=0))[0]
+                    mlp_probs = {self.emotions[i]: float(mlp_preds[i]) for i in range(len(self.emotions))}
+                    probs = {
+                        e: 0.72 * probs.get(e, 0.0) + 0.28 * mlp_probs.get(e, 0.0)
+                        for e in self.emotions
+                    }
+                    blended_total = sum(probs.values())
+                    if blended_total > 0:
+                        probs = {k: v / blended_total for k, v in probs.items()}
+                except Exception:
+                    pass
 
             dominant = max(probs, key=probs.get)
             return probs, dominant

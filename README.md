@@ -2,6 +2,8 @@
 
 ## AI-Powered Behavior & Attention Analytics Suite
 
+**Live Deployment (Vercel):** https://auraeye-saisrichandana18704-1934s-projects.vercel.app
+
 AuraEye is a real-time AI-powered behavioral analytics platform that captures facial expressions, emotional sentiment, and user attention patterns using computer vision and machine learning techniques. The system provides live emotion detection, focus tracking, engagement analytics, and detailed session reports through an interactive dashboard.
 
 ---
@@ -43,32 +45,30 @@ Detects the following emotions in real time:
 At the end of every session, AuraEye generates:
 
 - Total focus score
-- Dominant emotions
+- Dominant emotions & emotion distribution breakdown
 - Timeline of events
-- Session analytics
-- Downloadable JSON report
+- Full-session analytics & blink rate
+- Downloadable JSON and CSV reports
 
 ---
 
-## System Architecture
+## Architecture & Execution Modes
+
+AuraEye supports two real-time inference engines seamlessly from the same dashboard:
+
+1. **Browser Edge AI (Default)**: Runs MediaPipe `FaceLandmarker` (WebAssembly + WebGL GPU) directly inside the browser at 30+ FPS with zero server round-trip and full on-device privacy.
+2. **Cloud FastAPI Pipeline**: Streams frames over WebSockets (`/api/ws`) with automatic HTTP (`/api/analyze`) fallback to a FastAPI backend running MediaPipe Tasks, OpenCV `solvePnP`, and a blendshape + Scikit-Learn MLP ensemble (plus optional TensorFlow CNN locally).
 
 ```text
 Webcam Feed
       ↓
-React Frontend (Vite)
+React Frontend (Vite + MediaPipe Edge AI)
+      ├──▶ On-Device WebGL/WASM Inference (Default, 30+ FPS)
+      └──▶ Optional Cloud Stream (/api/ws or /api/analyze)
+                ↓
+           FastAPI Backend (MediaPipe + OpenCV + Sklearn MLP)
       ↓
-WebSocket Streaming
-(320x240 @ 12 FPS)
-      ↓
-FastAPI Backend
-      ↓
-MediaPipe Face Landmarker
-      ↓
-Emotion Classification
-      ↓
-Attention Analytics
-      ↓
-Live Dashboard and Reports
+Live Dashboard, Sustained Drowsiness/Yawn Alerts & JSON/CSV Reports
 ```
 
 ---

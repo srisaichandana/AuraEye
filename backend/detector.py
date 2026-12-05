@@ -1,4 +1,5 @@
 import os
+import tempfile
 import urllib.request
 import cv2
 import numpy as np
@@ -7,20 +8,47 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import math
 
+
+class HeadPoseSmoother:
+    """Per-session EMA smoother for head pose angles."""
+
+    def __init__(self, alpha=0.25):
+        self.alpha = alpha
+        self.pitch = None
+        self.yaw = None
+        self.roll = None
+
+    def update(self, raw_pitch, raw_yaw, raw_roll):
+        if self.pitch is None:
+            self.pitch = raw_pitch
+            self.yaw = raw_yaw
+            self.roll = raw_roll
+        else:
+            a = self.alpha
+            self.pitch = self.pitch * (1.0 - a) + raw_pitch * a
+            self.yaw = self.yaw * (1.0 - a) + raw_yaw * a
+            self.roll = self.roll * (1.0 - a) + raw_roll * a
+        return self.pitch, self.yaw, self.roll
+
+
 class FaceBehaviorDetector:
     def __init__(self):
-        # 1. Download Model Asset if missing
+        # 1. Resolve writable model path (serverless environments only allow writes in /tmp)
         model_dir = os.path.dirname(os.path.abspath(__file__))
-        model_path = os.path.join(model_dir, "face_landmarker.task")
+        local_model_path = os.path.join(model_dir, "face_landmarker.task")
+        tmp_model_path = os.path.join(tempfile.gettempdir(), "face_landmarker.task")
+        model_path = local_model_path if os.path.exists(local_model_path) else (
+            local_model_path if os.access(model_dir, os.W_OK) else tmp_model_path
+        )
         model_url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 
         if not os.path.exists(model_path):
-            print(f"Downloading face landmarker task model from {model_url}...")
+            print(f"Downloading face landmarker task model from {model_url} to {model_path}...")
             req = urllib.request.Request(
-                model_url, 
+                model_url,
                 headers={'User-Agent': 'Mozilla/5.0'}
             )
-            with urllib.request.urlopen(req) as response, open(model_path, 'wb') as out_file:
+            with urllib.request.urlopen(req, timeout=30) as response, open(model_path, 'wb') as out_file:
                 out_file.write(response.read())
             print("Face landmarker task model downloaded successfully.")
 
@@ -159,7 +187,7 @@ class FaceBehaviorDetector:
 
         return np.array(features, dtype=np.float32)
 
-    def process_frame(self, frame, classifier_mode="landmark", emotion_classifier=None):
+    def process_frame(self, frame, classifier_mode="landmark", emotion_classifier=None, smoother=None):
         """
         Process BGR frame using the new Tasks API.
         """
@@ -213,19 +241,22 @@ class FaceBehaviorDetector:
 
         # Head Pose estimation (using corrected coordinate systems)
         raw_pitch, raw_yaw, raw_roll, pose_axis = self.estimate_head_pose(face_landmarks, w, h)
-        
-        # Exponential Moving Average (EMA) to filter out high-frequency noise/jitter
-        if not hasattr(self, 'pitch_ema'):
-            self.pitch_ema = raw_pitch
-            self.yaw_ema = raw_yaw
-            self.roll_ema = raw_roll
-        else:
-            alpha = 0.25  # Smoothing factor (lower = smoother)
-            self.pitch_ema = self.pitch_ema * (1.0 - alpha) + raw_pitch * alpha
-            self.yaw_ema = self.yaw_ema * (1.0 - alpha) + raw_yaw * alpha
-            self.roll_ema = self.roll_ema * (1.0 - alpha) + raw_roll * alpha
 
-        pitch, yaw, roll = self.pitch_ema, self.yaw_ema, self.roll_ema
+        # Exponential Moving Average (EMA) to filter out high-frequency noise/jitter
+        # Use caller-supplied smoother for session isolation across concurrent clients
+        if smoother is not None:
+            pitch, yaw, roll = smoother.update(raw_pitch, raw_yaw, raw_roll)
+        else:
+            if not hasattr(self, 'pitch_ema'):
+                self.pitch_ema = raw_pitch
+                self.yaw_ema = raw_yaw
+                self.roll_ema = raw_roll
+            else:
+                alpha = 0.25
+                self.pitch_ema = self.pitch_ema * (1.0 - alpha) + raw_pitch * alpha
+                self.yaw_ema = self.yaw_ema * (1.0 - alpha) + raw_yaw * alpha
+                self.roll_ema = self.roll_ema * (1.0 - alpha) + raw_roll * alpha
+            pitch, yaw, roll = self.pitch_ema, self.yaw_ema, self.roll_ema
 
         # Focus thresholds calibrated for screen use:
         # Looking straight: angles around 0°

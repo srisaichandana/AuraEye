@@ -1,89 +1,203 @@
 import React, { useRef, useEffect, useState } from 'react';
-import { Camera, CameraOff, AlertTriangle, Eye, ShieldAlert } from 'lucide-react';
+import {
+  Camera,
+  CameraOff,
+  AlertTriangle,
+  Eye,
+  ShieldAlert,
+  Crosshair,
+  Grid,
+  Cpu,
+  Cloud,
+} from 'lucide-react';
+import { getEdgeLandmarker, EdgeSessionAnalyzer } from '../utils/edgeAnalyzer';
 
-const WebcamStream = ({ 
-  wsConnected, 
-  sendFrame, 
-  lastResult, 
-  isSessionActive, 
-  startSession, 
+const EMOTION_COLORS = {
+  Neutral: '#3b82f6',
+  Happy: '#f59e0b',
+  Sad: '#06b6d4',
+  Angry: '#ef4444',
+  Fear: '#8b5cf6',
+  Surprise: '#ec4899',
+  Disgust: '#10b981',
+};
+
+const WebcamStream = ({
+  engineMode,
+  setEngineMode,
+  wsConnected,
+  sendFrame,
+  onEdgeResult,
+  lastResult,
+  isSessionActive,
+  startSession,
   stopSession,
   classifierMode,
-  setClassifierMode
+  setClassifierMode,
+  isCalibrated,
+  onCalibrateChange,
 }) => {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
-  const [hasWebcam, setHasWebcam] = useState(false);
-  const [stream, setStream] = useState(null);
-  const [fpsVal, setFpsVal] = useState(0);
+  const streamRef = useRef(null);
+  const edgeAnalyzerRef = useRef(new EdgeSessionAnalyzer());
+  const offscreenCanvasRef = useRef(null);
 
-  // Initialize Webcam
+  const [cameraError, setCameraError] = useState(null);
+  const [edgeStatus, setEdgeStatus] = useState('idle'); // idle | loading | ready | error
+  const [showMesh, setShowMesh] = useState(true);
+
+  // Initialize & safely clean up webcam stream
   useEffect(() => {
-    if (isSessionActive) {
-      navigator.mediaDevices.getUserMedia({ 
-        video: { width: 640, height: 480, frameRate: { ideal: 15 } }, 
-        audio: false 
-      })
-      .then((mediaStream) => {
-        setStream(mediaStream);
-        if (videoRef.current) {
-          videoRef.current.srcObject = mediaStream;
-        }
-        setHasWebcam(true);
-      })
-      .catch((err) => {
-        console.error("Error accessing webcam:", err);
-        setHasWebcam(false);
-      });
-    } else {
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-        setStream(null);
+    let cancelled = false;
+
+    const stopCurrentStream = () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
       }
       if (videoRef.current) {
         videoRef.current.srcObject = null;
       }
+    };
+
+    if (!isSessionActive) {
+      stopCurrentStream();
+      setCameraError(null);
+      return;
     }
 
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Webcam API is unavailable in this browser or non-HTTPS context.');
+      return;
+    }
+
+    navigator.mediaDevices
+      .getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+        audio: false,
+      })
+      .then((mediaStream) => {
+        if (cancelled) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        streamRef.current = mediaStream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = mediaStream;
+        }
+        setCameraError(null);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setCameraError(err?.message || 'Unable to access webcam. Check browser permissions.');
+        }
+      });
+
     return () => {
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-      }
+      cancelled = true;
+      stopCurrentStream();
     };
   }, [isSessionActive]);
 
-  // Frame sender loop
+  // Browser Edge AI processing loop
   useEffect(() => {
-    let frameId;
+    if (!isSessionActive || engineMode !== 'edge') {
+      if (engineMode !== 'edge') setEdgeStatus('idle');
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = null;
+    let lastVideoTime = -1;
+    edgeAnalyzerRef.current.reset();
+    onCalibrateChange(false);
+    edgeAnalyzerRef.current.clearCalibration();
+
+    const runEdgeLoop = async () => {
+      setEdgeStatus('loading');
+      try {
+        const landmarker = await getEdgeLandmarker();
+        if (cancelled) return;
+        setEdgeStatus('ready');
+
+        const step = () => {
+          if (cancelled) return;
+          const video = videoRef.current;
+          if (video && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+            lastVideoTime = video.currentTime;
+            try {
+              const result = edgeAnalyzerRef.current.analyzeVideoFrame(
+                landmarker,
+                video,
+                performance.now()
+              );
+              onEdgeResult(result);
+            } catch (err) {
+              console.error('Edge inference frame error:', err);
+            }
+          }
+          rafId = requestAnimationFrame(step);
+        };
+        rafId = requestAnimationFrame(step);
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Failed to initialize MediaPipe Edge AI:', err);
+          setEdgeStatus('error');
+        }
+      }
+    };
+
+    runEdgeLoop();
+
+    return () => {
+      cancelled = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [isSessionActive, engineMode, onEdgeResult, onCalibrateChange]);
+
+  // Cloud pipeline frame sender loop (~12 FPS)
+  useEffect(() => {
+    if (!isSessionActive || engineMode !== 'cloud' || !wsConnected) return;
+
+    let cancelled = false;
+    let timerId = null;
+    let rafId = null;
+
+    if (!offscreenCanvasRef.current) {
+      const c = document.createElement('canvas');
+      c.width = 320;
+      c.height = 240;
+      offscreenCanvasRef.current = c;
+    }
+
     const sendLoop = () => {
-      if (isSessionActive && wsConnected && videoRef.current && videoRef.current.readyState === 4) {
-        // Create offscreen canvas to scale and convert frame to base64 JPEG
-        const tempCanvas = document.createElement('canvas');
-        tempCanvas.width = 320; // 320x240 is perfect: reduces network bandwidth, fast processing, highly accurate!
-        tempCanvas.height = 240;
-        const ctx = tempCanvas.getContext('2d');
-        
-        // Draw video frame to canvas
-        ctx.drawImage(videoRef.current, 0, 0, tempCanvas.width, tempCanvas.height);
-        
-        // Export to JPEG base64
-        const dataUrl = tempCanvas.toDataURL('image/jpeg', 0.6); // 0.6 quality is optimal
+      if (cancelled) return;
+      const video = videoRef.current;
+      if (video && video.readyState >= 2) {
+        const offscreen = offscreenCanvasRef.current;
+        const ctx = offscreen.getContext('2d');
+        ctx.drawImage(video, 0, 0, offscreen.width, offscreen.height);
+        const dataUrl = offscreen.toDataURL('image/jpeg', 0.6);
         sendFrame(dataUrl);
       }
-      // Limit sending frequency to ~12 FPS to avoid WebSocket congestion
-      setTimeout(() => {
-        frameId = requestAnimationFrame(sendLoop);
+      timerId = setTimeout(() => {
+        if (!cancelled) {
+          rafId = requestAnimationFrame(sendLoop);
+        }
       }, 80);
     };
 
-    if (isSessionActive && wsConnected) {
-      frameId = requestAnimationFrame(sendLoop);
-    }
+    rafId = requestAnimationFrame(sendLoop);
 
-    return () => cancelAnimationFrame(frameId);
-  }, [isSessionActive, wsConnected, sendFrame]);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [isSessionActive, engineMode, wsConnected, sendFrame]);
 
-  // Draw overlay landmarks & head pose
+  // Draw mirrored overlay landmarks, readable bounding box label, and head pose vector
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -94,170 +208,215 @@ const WebcamStream = ({
 
     const w = canvas.width;
     const h = canvas.height;
+    const mirrorX = (normX) => (1 - normX) * w;
+    const activeColor = EMOTION_COLORS[lastResult.dominant_emotion] || '#3b82f6';
 
-    // Resolve color based on dominant emotion
-    const emotionColors = {
-      "Neutral": "#3b82f6",   // Blue
-      "Happy": "#f59e0b",     // Gold
-      "Sad": "#06b6d4",       // Cyan
-      "Angry": "#ef4444",     // Red
-      "Fear": "#8b5cf6",      // Violet
-      "Surprise": "#ec4899",  // Pink
-      "Disgust": "#10b981"    // Green
-    };
-    const activeColor = emotionColors[lastResult.dominant_emotion] || "#3b82f6";
-
-    // 1. Draw Bounding Box (Bounding Box is in normalized coordinates)
+    // 1. Bounding box (mirrored horizontally to align with mirrored video)
     const bbox = lastResult.bbox;
-    ctx.strokeStyle = activeColor;
-    ctx.lineWidth = 2;
-    ctx.shadowBlur = 10;
-    ctx.shadowColor = activeColor;
-    
-    ctx.strokeRect(
-      bbox.xmin * w, 
-      bbox.ymin * h, 
-      (bbox.xmax - bbox.xmin) * w, 
-      (bbox.ymax - bbox.ymin) * h
-    );
-    
-    // Draw Emotion label above bounding box
-    ctx.fillStyle = activeColor;
-    ctx.font = "bold 12px 'Plus Jakarta Sans', sans-serif";
-    ctx.shadowBlur = 0;
-    ctx.fillText(
-      `${lastResult.dominant_emotion} (${Math.round((lastResult.emotions[lastResult.dominant_emotion] || 0) * 100)}%)`,
-      bbox.xmin * w,
-      (bbox.ymin * h) - 6
-    );
+    if (bbox) {
+      const boxLeft = mirrorX(bbox.xmax);
+      const boxRight = mirrorX(bbox.xmin);
+      const boxTop = bbox.ymin * h;
+      const boxWidth = boxRight - boxLeft;
+      const boxHeight = (bbox.ymax - bbox.ymin) * h;
 
-    // Helper to draw connecting paths of landmark coordinates
+      ctx.strokeStyle = activeColor;
+      ctx.lineWidth = 2;
+      ctx.shadowBlur = 10;
+      ctx.shadowColor = activeColor;
+      ctx.strokeRect(boxLeft, boxTop, boxWidth, boxHeight);
+
+      // Readable left-to-right emotion label above box
+      ctx.fillStyle = activeColor;
+      ctx.font = "bold 13px 'Plus Jakarta Sans', sans-serif";
+      ctx.shadowBlur = 0;
+      const confidence = Math.round((lastResult.emotions?.[lastResult.dominant_emotion] || 0) * 100);
+      ctx.fillText(
+        `${lastResult.dominant_emotion} (${confidence}%)`,
+        boxLeft,
+        Math.max(16, boxTop - 7)
+      );
+    }
+
+    // 2. Face mesh landmarks
     const drawPath = (points, closePath = false) => {
       if (!points || points.length === 0) return;
       ctx.beginPath();
-      ctx.moveTo(points[0].x * w, points[0].y * h);
+      ctx.moveTo(mirrorX(points[0].x), points[0].y * h);
       for (let i = 1; i < points.length; i++) {
-        ctx.lineTo(points[i].x * w, points[i].y * h);
+        ctx.lineTo(mirrorX(points[i].x), points[i].y * h);
       }
-      if (closePath) {
-        ctx.closePath();
-      }
+      if (closePath) ctx.closePath();
       ctx.stroke();
     };
 
-    // Draw Face Mesh Components (lips, eyes, nose, outline, eyebrows)
-    ctx.lineWidth = 1;
-    ctx.shadowBlur = 3;
-    ctx.shadowColor = activeColor;
-    ctx.strokeStyle = `${activeColor}aa`; // Semi-transparent for mesh lines
+    if (showMesh && lastResult.landmarks) {
+      ctx.lineWidth = 1;
+      ctx.shadowBlur = 3;
+      ctx.shadowColor = activeColor;
+      ctx.strokeStyle = `${activeColor}aa`;
 
-    const landmarks = lastResult.landmarks;
-    if (landmarks) {
-      drawPath(landmarks.outline, true);
-      drawPath(landmarks.lips, true);
-      drawPath(landmarks.left_eye, true);
-      drawPath(landmarks.right_eye, true);
-      drawPath(landmarks.left_eyebrow);
-      drawPath(landmarks.right_eyebrow);
-      drawPath(landmarks.nose);
+      drawPath(lastResult.landmarks.outline, true);
+      drawPath(lastResult.landmarks.lips, true);
+      drawPath(lastResult.landmarks.left_eye, true);
+      drawPath(lastResult.landmarks.right_eye, true);
+      drawPath(lastResult.landmarks.left_eyebrow);
+      drawPath(lastResult.landmarks.right_eyebrow);
+      drawPath(lastResult.landmarks.nose);
     }
 
-    // Draw Head Pose Vector
+    // 3. 3D Head Pose Vector
     const pose = lastResult.pose;
-    if (pose && pose.axis && pose.axis.start && pose.axis.end) {
+    if (pose?.axis?.start && pose?.axis?.end) {
       const start = pose.axis.start;
       const end = pose.axis.end;
-      
-      // Draw 3D axis vector from nose tip
+
       ctx.beginPath();
-      ctx.moveTo(start.x * w, start.y * h);
-      ctx.lineTo(end.x * w, end.y * h);
-      
-      ctx.strokeStyle = "#10b981"; // green line for look vector
+      ctx.moveTo(mirrorX(start.x), start.y * h);
+      ctx.lineTo(mirrorX(end.x), end.y * h);
+
+      ctx.strokeStyle = '#10b981';
       ctx.lineWidth = 4;
       ctx.shadowBlur = 12;
-      ctx.shadowColor = "#10b981";
+      ctx.shadowColor = '#10b981';
       ctx.stroke();
 
-      // Draw Nose Tip Point
       ctx.beginPath();
-      ctx.arc(start.x * w, start.y * h, 4, 0, 2 * Math.PI);
-      ctx.fillStyle = "#ffffff";
+      ctx.arc(mirrorX(start.x), start.y * h, 4, 0, 2 * Math.PI);
+      ctx.fillStyle = '#ffffff';
       ctx.fill();
       ctx.shadowBlur = 0;
     }
-  }, [lastResult, isSessionActive]);
+  }, [lastResult, isSessionActive, showMesh]);
 
-  // Extract alerts for UI indicators
-  const eyesClosed = lastResult?.metrics?.eyes_closed;
+  const handleCalibrate = () => {
+    if (isCalibrated) {
+      edgeAnalyzerRef.current.clearCalibration();
+      onCalibrateChange(false);
+    } else {
+      edgeAnalyzerRef.current.calibrateNeutral();
+      onCalibrateChange(true);
+    }
+  };
+
+  const isDrowsy = lastResult?.metrics?.drowsy;
   const yawning = lastResult?.metrics?.yawning;
   const lookingAway = lastResult?.pose?.is_looking_away;
 
   return (
     <div className="dashboard-card">
-      <div className="dashboard-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
+      <div
+        className="dashboard-card-header"
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: '12px',
+          width: '100%',
+        }}
+      >
         <div className="dashboard-card-title">
           <Camera size={20} />
           Real-Time Video Analytics
         </div>
-        
-        {/* Model Toggle Switches */}
-        {isSessionActive && (
-          <div style={{ display: 'flex', gap: '8px', background: 'rgba(255,255,255,0.03)', padding: '4px', borderRadius: '8px', border: '1px solid var(--card-border)' }}>
-            <button 
-              className={`btn`} 
-              style={{ 
-                padding: '4px 10px', 
-                fontSize: '0.75rem', 
-                borderRadius: '6px', 
-                background: classifierMode === 'landmark' ? 'var(--emotion-color)' : 'transparent',
-                color: classifierMode === 'landmark' ? '#fff' : 'var(--text-secondary)'
-              }}
-              onClick={() => setClassifierMode('landmark')}
+
+        <div className="toolbar-group">
+          {/* Engine Mode Switcher */}
+          <div className="segmented-control" title="Select AI inference engine">
+            <button
+              type="button"
+              className={`seg-btn ${engineMode === 'edge' ? 'active' : ''}`}
+              onClick={() => setEngineMode('edge')}
             >
-              Landmark CPU
+              <Cpu size={13} />
+              Edge AI
             </button>
-            <button 
-              className={`btn`}
-              style={{ 
-                padding: '4px 10px', 
-                fontSize: '0.75rem', 
-                borderRadius: '6px', 
-                background: classifierMode === 'cnn' ? 'var(--emotion-color)' : 'transparent',
-                color: classifierMode === 'cnn' ? '#fff' : 'var(--text-secondary)'
-              }}
-              onClick={() => setClassifierMode('cnn')}
+            <button
+              type="button"
+              className={`seg-btn ${engineMode === 'cloud' ? 'active' : ''}`}
+              onClick={() => setEngineMode('cloud')}
             >
-              CNN Deep
+              <Cloud size={13} />
+              Cloud API
             </button>
           </div>
-        )}
+
+          {/* Cloud Classifier Toggle */}
+          {isSessionActive && engineMode === 'cloud' && (
+            <div className="segmented-control">
+              <button
+                type="button"
+                className={`seg-btn ${classifierMode === 'landmark' ? 'active' : ''}`}
+                onClick={() => setClassifierMode('landmark')}
+              >
+                Landmark
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${classifierMode === 'cnn' ? 'active' : ''}`}
+                onClick={() => setClassifierMode('cnn')}
+              >
+                CNN Deep
+              </button>
+            </div>
+          )}
+
+          {/* Overlay Mesh & Pose Calibration */}
+          {isSessionActive && (
+            <div className="segmented-control">
+              <button
+                type="button"
+                className={`seg-btn ${showMesh ? 'active' : ''}`}
+                onClick={() => setShowMesh((v) => !v)}
+                title="Toggle face mesh overlay"
+              >
+                <Grid size={13} />
+                Mesh
+              </button>
+              {engineMode === 'edge' && (
+                <button
+                  type="button"
+                  className={`seg-btn ${isCalibrated ? 'active' : ''}`}
+                  onClick={handleCalibrate}
+                  title="Set current sitting posture as neutral 0° reference"
+                >
+                  <Crosshair size={13} />
+                  {isCalibrated ? 'Calibrated' : 'Calibrate'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
+
+      {cameraError && (
+        <div className="error-banner">
+          <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+          <span>{cameraError}</span>
+        </div>
+      )}
+
+      {engineMode === 'edge' && edgeStatus === 'error' && (
+        <div className="error-banner">
+          <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+          <span>Could not load Browser Edge AI model. Try switching to Cloud API mode.</span>
+        </div>
+      )}
 
       {/* Stream Window */}
       <div className="stream-container">
         {isSessionActive ? (
           <>
-            <video 
-              ref={videoRef} 
-              autoPlay 
-              playsInline 
-              muted 
-              className="webcam-video"
-            />
-            <canvas 
-              ref={canvasRef} 
-              width={640} 
-              height={480} 
-              className="canvas-overlay"
-            />
+            <video ref={videoRef} autoPlay playsInline muted className="webcam-video" />
+            <canvas ref={canvasRef} width={640} height={480} className="canvas-overlay" />
 
             {/* Warnings Overlay */}
             <div className="warning-overlay">
-              {eyesClosed && (
+              {isDrowsy && (
                 <div className="alert-pill">
                   <ShieldAlert size={16} />
-                  DROWSINESS DETECTED
+                  DROWSINESS DETECTED (SUSTAINED CLOSURE)
                 </div>
               )}
               {yawning && (
@@ -278,10 +437,17 @@ const WebcamStream = ({
             <div className="camera-indicators">
               <div className="cam-badge">
                 <span className="status-dot online"></span>
-                LIVE STREAM
+                {engineMode === 'edge'
+                  ? edgeStatus === 'loading'
+                    ? 'LOADING EDGE MODEL...'
+                    : 'EDGE AI LIVE'
+                  : wsConnected
+                  ? 'CLOUD STREAM'
+                  : 'CONNECTING...'}
               </div>
               <div className="cam-badge">
-                FPS: {lastResult?.fps ? Math.round(lastResult.fps) : 0} | LATENCY: {lastResult?.latency ? Math.round(lastResult.latency * 1000) : 0}ms
+                FPS: {lastResult?.fps ? Math.round(lastResult.fps) : 0} | LATENCY:{' '}
+                {lastResult?.latency ? Math.round(lastResult.latency * 1000) : 0}ms
               </div>
             </div>
           </>
@@ -289,7 +455,9 @@ const WebcamStream = ({
           <div className="stream-placeholder">
             <CameraOff className="stream-placeholder-icon" />
             <p style={{ fontWeight: 600 }}>Analytics Session Inactive</p>
-            <p style={{ fontSize: '0.8rem', opacity: 0.7 }}>Start the session to enable facial recognition pipeline</p>
+            <p style={{ fontSize: '0.8rem', opacity: 0.7 }}>
+              Start the session to enable real-time facial &amp; attention analytics
+            </p>
           </div>
         )}
       </div>
@@ -297,12 +465,20 @@ const WebcamStream = ({
       {/* Controls */}
       <div className="controls-panel">
         {!isSessionActive ? (
-          <button className="btn btn-primary" onClick={startSession} style={{ flex: 1, justifyContent: 'center' }}>
+          <button
+            className="btn btn-primary"
+            onClick={startSession}
+            style={{ flex: 1, justifyContent: 'center' }}
+          >
             Start Live Analytics
           </button>
         ) : (
-          <button className="btn btn-danger" onClick={stopSession} style={{ flex: 1, justifyContent: 'center' }}>
-            Stop & Generate Report
+          <button
+            className="btn btn-danger"
+            onClick={stopSession}
+            style={{ flex: 1, justifyContent: 'center' }}
+          >
+            Stop &amp; Generate Report
           </button>
         )}
       </div>

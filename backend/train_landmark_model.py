@@ -131,7 +131,7 @@ def generate_synthetic_data(samples_per_class=1500):
 
     return np.array(X, dtype=np.float32), np.array(y, dtype=np.int32)
 
-def train_and_save_landmark_model():
+def train_and_save_landmark_model(model_path=None):
     """Train the MLP Classifier and save to a joblib file."""
     print("Generating training data...")
     X, y = generate_synthetic_data(samples_per_class=2000)
@@ -163,10 +163,12 @@ def train_and_save_landmark_model():
     print(f"Landmark Model trained! Training Acc: {train_acc:.4f}, Testing Acc: {test_acc:.4f}")
 
     # Save the model
-    model_dir = os.path.dirname(os.path.abspath(__file__))
-    model_path = os.path.join(model_dir, "landmark_model.joblib")
+    if model_path is None:
+        model_dir = os.path.dirname(os.path.abspath(__file__))
+        model_path = os.path.join(model_dir, "landmark_model.joblib")
     joblib.dump(model, model_path)
     print(f"Model saved to {model_path}")
+    return model
 
 if __name__ == "__main__":
     train_and_save_landmark_model()
